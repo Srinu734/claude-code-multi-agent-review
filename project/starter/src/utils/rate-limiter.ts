@@ -1,28 +1,31 @@
+
 /**
- * Rate Limiter for API requests and token usage
- * Prevents exceeding Anthropic API rate limits
+ * Rate Limiter for API requests and token usage.
  *
- * This implements a token bucket algorithm with sliding window.
+ * Prevents exceeding Anthropic API rate limits.
  *
- * Concepts:
- * - Tracks requests and tokens used in the last 60 seconds (sliding window)
- * - Limits concurrent requests to prevent overwhelming the API
- * - Uses token estimation to prevent exceeding token-per-minute limits
+ * Features:
+ * - Tracks requests and tokens in the last 60 seconds.
+ * - Limits concurrent API requests.
+ * - Estimates token usage.
+ * - Uses a sliding window algorithm.
  */
 
 export interface RateLimiterConfig {
   /** Maximum requests per minute */
   maxRequestsPerMinute: number;
+
   /** Maximum tokens per minute */
   maxTokensPerMinute: number;
+
   /** Maximum concurrent requests */
   maxConcurrent: number;
 }
 
 export const DEFAULT_RATE_LIMITS: RateLimiterConfig = {
-  maxRequestsPerMinute: 50,      // Conservative default
-  maxTokensPerMinute: 100000,    // ~100k tokens/min
-  maxConcurrent: 5               // Max parallel requests
+  maxRequestsPerMinute: 50,
+  maxTokensPerMinute: 100000,
+  maxConcurrent: 5
 };
 
 interface RequestRecord {
@@ -30,63 +33,151 @@ interface RequestRecord {
   tokens: number;
 }
 
+const WINDOW_MS = 60_000;
+const BUFFER_MS = 100;
+const MAX_WAIT_MS = 5000;
+
 /**
- * Token bucket rate limiter with sliding window
+ * Rate Limiter Class
  */
 export class RateLimiter {
   private config: RateLimiterConfig;
+
   private requestHistory: RequestRecord[] = [];
-  private activeRequests: number = 0;
+
+  private activeRequests = 0;
+
+  private activeRequestRecords: RequestRecord[] = [];
+
   private waitQueue: Array<() => void> = [];
 
   constructor(config: Partial<RateLimiterConfig> = {}) {
-    this.config = { ...DEFAULT_RATE_LIMITS, ...config };
+    this.config = {
+      ...DEFAULT_RATE_LIMITS,
+      ...config
+    };
+
+    if (
+      !Number.isInteger(this.config.maxRequestsPerMinute) ||
+      this.config.maxRequestsPerMinute <= 0 ||
+      !Number.isInteger(this.config.maxTokensPerMinute) ||
+      this.config.maxTokensPerMinute <= 0 ||
+      !Number.isInteger(this.config.maxConcurrent) ||
+      this.config.maxConcurrent <= 0
+    ) {
+      throw new Error(
+        "Rate limiter configuration must contain positive integers."
+      );
+    }
   }
 
   /**
-   * Wait until a request can be made within rate limits
-   *
-   * This is the main entry point for rate limiting.
-   * It ensures:
-   * 1. Concurrent request limit is not exceeded
-   * 2. Request and token rate limits are respected
-   * 3. The request is recorded for future rate limit calculations
-   *
-   * @param estimatedTokens - Estimated tokens for this request
+   * Acquire permission to make an API request.
    */
   async acquire(estimatedTokens: number = 1000): Promise<void> {
-    // TODO: Implement acquire logic
-    // Steps:
-    // 1. Wait for a concurrent slot if maxConcurrent is reached
-    //    - Use waitForSlot() helper
-    // 2. Wait for rate limit availability
-    //    - Use waitForRateLimit(estimatedTokens) helper
-    // 3. Increment activeRequests
-    // 4. Add a record to requestHistory with current timestamp and estimatedTokens
-
-    throw new Error('Not implemented');
-  }
-
-  /**
-   * Release a request slot after completion
-   * @param actualTokens - Actual tokens used (updates estimate)
-   */
-  release(actualTokens?: number): void {
-    this.activeRequests = Math.max(0, this.activeRequests - 1);
-
-    // Update last request with actual token count if provided
-    if (actualTokens !== undefined && this.requestHistory.length > 0) {
-      const lastRequest = this.requestHistory[this.requestHistory.length - 1];
-      lastRequest.tokens = actualTokens;
+    if (
+      !Number.isFinite(estimatedTokens) ||
+      estimatedTokens < 0
+    ) {
+      throw new Error(
+        "Estimated tokens must be a non-negative number."
+      );
     }
 
-    // Wake up next waiting request
-    const next = this.waitQueue.shift();
-    if (next) next();
+    if (estimatedTokens > this.config.maxTokensPerMinute) {
+      throw new Error(
+        "Estimated tokens exceed the maximum tokens allowed per minute."
+      );
+    }
+
+    while (true) {
+      this.pruneOldRecords();
+
+      // Check concurrent request limit.
+      if (this.activeRequests >= this.config.maxConcurrent) {
+        await this.waitForSlot();
+        continue;
+      }
+
+      // Calculate current request usage.
+      const requestsInWindow = this.requestHistory.length;
+
+      const tokensInWindow = this.requestHistory.reduce(
+        (sum, record) => sum + record.tokens,
+        0
+      );
+
+      const requestLimitReached =
+        requestsInWindow >= this.config.maxRequestsPerMinute;
+
+      const tokenLimitReached =
+        tokensInWindow + estimatedTokens >
+        this.config.maxTokensPerMinute;
+
+      // Wait if rate limits are reached.
+      if (requestLimitReached || tokenLimitReached) {
+        await this.waitForRateLimit(estimatedTokens);
+        continue;
+      }
+
+      // Create request record.
+      const requestRecord: RequestRecord = {
+        timestamp: Date.now(),
+        tokens: estimatedTokens
+      };
+
+      // Reserve the request slot.
+      this.activeRequests++;
+
+      this.activeRequestRecords.push(requestRecord);
+
+      this.requestHistory.push(requestRecord);
+
+      return;
+    }
   }
 
   /**
-   * Get current rate limit status
+   * Release a request slot after completion.
+   */
+  release(actualTokens?: number): void {
+    if (
+      actualTokens !== undefined &&
+      (!Number.isFinite(actualTokens) || actualTokens < 0)
+    ) {
+      throw new Error(
+        "Actual tokens must be a non-negative number."
+      );
+    }
+
+    // Get the oldest active request.
+    const requestRecord = this.activeRequestRecords.shift();
+
+    // Do not release a slot that was never acquired.
+    if (!requestRecord) {
+      return;
+    }
+
+    // Update actual token usage if supplied.
+    if (actualTokens !== undefined) {
+      requestRecord.tokens = actualTokens;
+    }
+
+    this.activeRequests = Math.max(
+      0,
+      this.activeRequests - 1
+    );
+
+    // Wake the next waiting request.
+    const next = this.waitQueue.shift();
+
+    if (next) {
+      next();
+    }
+  }
+
+  /**
+   * Get current rate limit status.
    */
   getStatus(): {
     activeRequests: number;
@@ -98,118 +189,158 @@ export class RateLimiter {
     this.pruneOldRecords();
 
     const requestsInWindow = this.requestHistory.length;
-    const tokensInWindow = this.requestHistory.reduce((sum, r) => sum + r.tokens, 0);
+
+    const tokensInWindow = this.requestHistory.reduce(
+      (sum, record) => sum + record.tokens,
+      0
+    );
 
     return {
       activeRequests: this.activeRequests,
+
       requestsInWindow,
+
       tokensInWindow,
-      availableRequests: Math.max(0, this.config.maxRequestsPerMinute - requestsInWindow),
-      availableTokens: Math.max(0, this.config.maxTokensPerMinute - tokensInWindow)
+
+      availableRequests: Math.max(
+        0,
+        this.config.maxRequestsPerMinute - requestsInWindow
+      ),
+
+      availableTokens: Math.max(
+        0,
+        this.config.maxTokensPerMinute - tokensInWindow
+      )
     };
   }
 
   /**
-   * Check if request can proceed immediately
-   *
-   * @param estimatedTokens - Estimated tokens for the request
-   * @returns true if the request can proceed without waiting
+   * Check whether a request can proceed immediately.
    */
   canProceed(estimatedTokens: number = 1000): boolean {
-    // TODO: Implement canProceed check
-    // Steps:
-    // 1. Call pruneOldRecords() to remove stale entries
-    // 2. Check if activeRequests < maxConcurrent
-    // 3. Calculate requestsInWindow (length of requestHistory)
-    // 4. Calculate tokensInWindow (sum of tokens in requestHistory)
-    // 5. Return true if ALL conditions are met:
-    //    - activeRequests < maxConcurrent
-    //    - requestsInWindow < maxRequestsPerMinute
-    //    - tokensInWindow + estimatedTokens <= maxTokensPerMinute
+    this.pruneOldRecords();
 
-    throw new Error('Not implemented');
+    if (
+      !Number.isFinite(estimatedTokens) ||
+      estimatedTokens < 0 ||
+      estimatedTokens > this.config.maxTokensPerMinute
+    ) {
+      return false;
+    }
+
+    const requestsInWindow = this.requestHistory.length;
+
+    const tokensInWindow = this.requestHistory.reduce(
+      (sum, record) => sum + record.tokens,
+      0
+    );
+
+    return (
+      this.activeRequests < this.config.maxConcurrent &&
+      requestsInWindow < this.config.maxRequestsPerMinute &&
+      tokensInWindow + estimatedTokens <=
+        this.config.maxTokensPerMinute
+    );
   }
 
   /**
-   * Wait for a concurrent request slot to become available
-   *
-   * This creates a Promise that resolves when release() is called
-   * and there's a queued waiter.
+   * Wait for an available concurrent request slot.
    */
   private async waitForSlot(): Promise<void> {
-    // TODO: Implement waitForSlot
-    // Hint: Create a new Promise and add its resolve function to waitQueue
-    // The resolve function will be called by release()
+    if (this.activeRequests < this.config.maxConcurrent) {
+      return;
+    }
 
-    throw new Error('Not implemented');
+    await new Promise<void>((resolve) => {
+      this.waitQueue.push(resolve);
+    });
   }
 
   /**
-   * Wait until rate limits allow the request to proceed
-   *
-   * This implements the sliding window algorithm.
-   * If we can't proceed immediately, we calculate how long to wait
-   * until the oldest request expires (falls out of the 60-second window).
-   *
-   * @param estimatedTokens - Estimated tokens for the request
+   * Wait until rate limits allow another request.
    */
-  private async waitForRateLimit(estimatedTokens: number): Promise<void> {
-    // TODO: Implement waitForRateLimit
-    // Steps:
-    // 1. Loop while canProceed(estimatedTokens) returns false
-    // 2. Call pruneOldRecords() to remove expired entries
-    // 3. If requestHistory is empty, break (no need to wait)
-    // 4. Calculate wait time:
-    //    - Get oldest timestamp: requestHistory[0].timestamp
-    //    - Calculate when it expires: oldestTimestamp + 60000 (60 seconds)
-    //    - Wait time = expiration time - now + small buffer (100ms)
-    //    - Use Math.max(100, waitTime) to ensure minimum wait
-    //    - Use Math.min(waitTime, 5000) to cap at 5 seconds
-    // 5. Sleep for the calculated wait time
-    // 6. Loop continues and checks again
+  private async waitForRateLimit(
+    estimatedTokens: number
+  ): Promise<void> {
+    while (true) {
+      this.pruneOldRecords();
 
-    throw new Error('Not implemented');
+      const requestsInWindow = this.requestHistory.length;
+
+      const tokensInWindow = this.requestHistory.reduce(
+        (sum, record) => sum + record.tokens,
+        0
+      );
+
+      const requestLimitReached =
+        requestsInWindow >= this.config.maxRequestsPerMinute;
+
+      const tokenLimitReached =
+        tokensInWindow + estimatedTokens >
+        this.config.maxTokensPerMinute;
+
+      if (!requestLimitReached && !tokenLimitReached) {
+        return;
+      }
+
+      // Safely get the oldest record.
+      const oldestRecord = this.requestHistory[0];
+
+      if (!oldestRecord) {
+        return;
+      }
+
+      const oldestTimestamp = oldestRecord.timestamp;
+
+      const expirationTime = oldestTimestamp + WINDOW_MS;
+
+      const waitTime = Math.max(
+        BUFFER_MS,
+        expirationTime - Date.now() + BUFFER_MS
+      );
+
+      // Wait before checking limits again.
+      await new Promise<void>((resolve) => {
+        setTimeout(
+          resolve,
+          Math.min(waitTime, MAX_WAIT_MS)
+        );
+      });
+    }
   }
 
   /**
-   * Remove request records older than 60 seconds (sliding window)
-   *
-   * This is called before checking rate limits to ensure we only
-   * count requests in the current 60-second window.
+   * Remove request records older than 60 seconds.
    */
   private pruneOldRecords(): void {
-    // TODO: Implement pruneOldRecords
-    // Steps:
-    // 1. Calculate the cutoff timestamp: Date.now() - 60000
-    // 2. Filter requestHistory to keep only records where timestamp > cutoff
-    // Hint: Use Array.filter()
+    const cutoffTimestamp = Date.now() - WINDOW_MS;
 
-    throw new Error('Not implemented');
+    this.requestHistory = this.requestHistory.filter(
+      (record) => record.timestamp > cutoffTimestamp
+    );
   }
 }
 
 /**
- * Wrap an async function with rate limiting
- *
- * This is a convenience function for applying rate limiting to any async operation.
+ * Wrap an asynchronous function with rate limiting.
  */
-export function withRateLimit<T>(
+export async function withRateLimit<T>(
   rateLimiter: RateLimiter,
   fn: () => Promise<T>,
   estimatedTokens: number = 1000
 ): Promise<T> {
-  return new Promise(async (resolve, reject) => {
-    try {
-      await rateLimiter.acquire(estimatedTokens);
-      const result = await fn();
-      rateLimiter.release();
-      resolve(result);
-    } catch (error) {
-      rateLimiter.release();
-      reject(error);
-    }
-  });
+  await rateLimiter.acquire(estimatedTokens);
+
+  try {
+    const result = await fn();
+
+    return result;
+  } finally {
+    rateLimiter.release();
+  }
 }
 
-// Global rate limiter instance
+/**
+ * Global rate limiter instance.
+ */
 export const globalRateLimiter = new RateLimiter();
