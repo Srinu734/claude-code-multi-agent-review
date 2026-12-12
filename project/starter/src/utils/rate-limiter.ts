@@ -9,6 +9,7 @@
  * - Limits concurrent API requests.
  * - Estimates token usage.
  * - Uses a sliding window algorithm.
+ * - Manages waiting requests using a queue.
  */
 
 export interface RateLimiterConfig {
@@ -93,40 +94,24 @@ export class RateLimiter {
     while (true) {
       this.pruneOldRecords();
 
-      // Check concurrent request limit.
+      // Wait for a concurrent request slot.
       if (this.activeRequests >= this.config.maxConcurrent) {
         await this.waitForSlot();
         continue;
       }
 
-      // Calculate current request usage.
-      const requestsInWindow = this.requestHistory.length;
-
-      const tokensInWindow = this.requestHistory.reduce(
-        (sum, record) => sum + record.tokens,
-        0
-      );
-
-      const requestLimitReached =
-        requestsInWindow >= this.config.maxRequestsPerMinute;
-
-      const tokenLimitReached =
-        tokensInWindow + estimatedTokens >
-        this.config.maxTokensPerMinute;
-
-      // Wait if rate limits are reached.
-      if (requestLimitReached || tokenLimitReached) {
+      // Check request and token limits.
+      if (!this.canProceed(estimatedTokens)) {
         await this.waitForRateLimit(estimatedTokens);
         continue;
       }
 
-      // Create request record.
+      // Reserve request slot.
       const requestRecord: RequestRecord = {
         timestamp: Date.now(),
         tokens: estimatedTokens
       };
 
-      // Reserve the request slot.
       this.activeRequests++;
 
       this.activeRequestRecords.push(requestRecord);
@@ -153,20 +138,17 @@ export class RateLimiter {
     // Get the oldest active request.
     const requestRecord = this.activeRequestRecords.shift();
 
-    // Do not release a slot that was never acquired.
+    // Prevent releasing a request that was never acquired.
     if (!requestRecord) {
       return;
     }
 
-    // Update actual token usage if supplied.
+    // Update actual token usage.
     if (actualTokens !== undefined) {
       requestRecord.tokens = actualTokens;
     }
 
-    this.activeRequests = Math.max(
-      0,
-      this.activeRequests - 1
-    );
+    this.activeRequests--;
 
     // Wake the next waiting request.
     const next = this.waitQueue.shift();
@@ -283,23 +265,21 @@ export class RateLimiter {
         return;
       }
 
-      // Safely get the oldest record.
       const oldestRecord = this.requestHistory[0];
 
       if (!oldestRecord) {
         return;
       }
 
-      const oldestTimestamp = oldestRecord.timestamp;
-
-      const expirationTime = oldestTimestamp + WINDOW_MS;
+      const expirationTime =
+        oldestRecord.timestamp + WINDOW_MS;
 
       const waitTime = Math.max(
         BUFFER_MS,
         expirationTime - Date.now() + BUFFER_MS
       );
 
-      // Wait before checking limits again.
+      // Wait and check again.
       await new Promise<void>((resolve) => {
         setTimeout(
           resolve,
@@ -332,9 +312,7 @@ export async function withRateLimit<T>(
   await rateLimiter.acquire(estimatedTokens);
 
   try {
-    const result = await fn();
-
-    return result;
+    return await fn();
   } finally {
     rateLimiter.release();
   }
